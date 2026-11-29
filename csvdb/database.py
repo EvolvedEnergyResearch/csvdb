@@ -970,8 +970,6 @@ class CsvDatabase(object):
             raise CsvdbException("read_validation_csv: a package name was not provided as an argument or in the CsvDatabase instance")
 
         extra_inputs = 'additional_valid_inputs'
-        # referenced_table3/referenced_field3 are optional for backwards compatibility
-        optional_cols = {'referenced_table3', 'referenced_field3'}
         col_names = ['table_name', 'column_name', 'not_null', 'linked_column', 'dtype', 'folder',
                      'referenced_table', 'referenced_field', 'referenced_table2', 'referenced_field2',
                      'referenced_table3', 'referenced_field3', 'cascade_delete', extra_inputs]
@@ -992,8 +990,8 @@ class CsvDatabase(object):
             if name_set - col_set - optional_col_set:
                 raise ValidationFormatError('Unknown validation columns: {}'.format(name_set - col_set - optional_col_set))
 
-            if col_set - name_set - optional_cols:
-                raise ValidationFormatError('Missing validation columns: {}'.format(col_set - name_set - optional_cols))
+            if col_set - name_set - optional_col_set:
+                raise ValidationFormatError('Missing validation columns: {}'.format(col_set - name_set - optional_col_set))
 
         # positions are read by name so optional columns can appear in any order
         col_pos = {name: idx for idx, name in enumerate(names)}
@@ -1008,7 +1006,7 @@ class CsvDatabase(object):
 
             (table_name, column_name, not_null, linked_column, dtype, folder,
              referenced_table, referenced_field, referenced_table2, referenced_field2,
-             referenced_table3, referenced_field3, cascade_delete, extra) = map(value, col_names[:10] + ['referenced_table3', 'referenced_field3'] + col_names[10:])
+             referenced_table3, referenced_field3, cascade_delete, extra) = map(value, col_names)
 
             # convert "additional inputs" col into a list of strings of all non-empty values
             # from trailing, unnamed or generic (_c_NN) columns. If initial value is '', convert
