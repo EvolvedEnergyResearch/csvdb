@@ -133,10 +133,10 @@ class DataObject(object):
         tbl = db.get_table(tbl_name)
         md = tbl.metadata
         index_cols = [c for c in md.df_cols if c not in md.df_value_col + ['sensitivity']]
+        timeseries = timeseries.copy()  # before any assignment: a slice warns SettingWithCopyWarning on every table
         if 'gau' in timeseries.columns:
             timeseries['gau'] = timeseries['gau'].astype(str)
         # replace NaNs in the index with 'None', which pandas treats better. The issue is we cannot have an index with all NaNs
-        timeseries = timeseries.copy()  # avoid warning about setting a slice
         timeseries[index_cols] = timeseries[index_cols].fillna('_empty_')
         timeseries = timeseries.set_index(index_cols).sort_index()
         return timeseries
