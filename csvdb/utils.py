@@ -3,20 +3,6 @@ import numpy as np
 import pandas as pd
 from .error import CsvdbException
 
-def col_match(col, value):
-    """Deprecated: the query-string form of a single filter condition.
-
-    Kept only for callers outside this package. `filter_query` no longer builds a query
-    string -- see the note there for why.
-    """
-    if value is None:
-        return '{} is None'.format(col)
-
-    if isinstance(value, (int,  float)):
-        return '{} == {}'.format(col, value)
-
-    return '{} == "{}"'.format(col, value)
-
 def ensure_tuple(obj):
     if isinstance(obj, tuple):
         return obj
@@ -191,34 +177,16 @@ def camelCase(s):
     """
     return s.title().replace('_', '') if '_' in s else s
 
-def importFrom(modname, objname, asTuple=False):
+def importFromDotSpec(spec):
     """
-    Import `modname` and return reference to `objname` within the module.
+    Import an object from a dotted spec such as "a.b.c.x" (module "a.b.c", object "x").
 
-    :param modname: (str) the name of a Python module
-    :param objname: (str) the name of an object in module `modname`
-    :param asTuple: (bool) if True a tuple is returned, otherwise just the object
-    :return: (object or (module, object)) depending on `asTuple`
+    :raises CsvdbException: if the import fails
     """
     from importlib import import_module
 
-    module = import_module(modname, package=None)
-    obj = getattr(module, objname)
-    return ((module, obj) if asTuple else obj)
-
-def importFromDotSpec(spec):
-    """
-    Import an object from an arbitrary dotted sequence of packages, e.g.,
-    "a.b.c.x" by splitting this into "a.b.c" and "x" and calling importFrom().
-
-    :param spec: (str) a specification of the form package.module.object
-    :return: none
-    :raises PygcamException: if the import fails
-    """
     modname, objname = spec.rsplit('.', 1)
-
     try:
-        return importFrom(modname, objname)
-
+        return getattr(import_module(modname), objname)
     except ImportError:
         raise CsvdbException("Can't import '%s' from '%s'" % (objname, modname))

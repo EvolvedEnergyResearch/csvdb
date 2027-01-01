@@ -1,9 +1,7 @@
 
 from glob import glob
 import os
-import types
 from .error import CsvdbException, ValidationFormatError
-import pdb
 import numpy as np
 
 _True  = ['t', 'y', 'true',  'yes', 'on']
@@ -13,48 +11,33 @@ _Bool  = _True + _False
 def str_to_bool(value):
     return isinstance(value, str) and value.lower() in _True
 
+def _bad_values(series, nullable, is_ok):
+    """(row label, value) pairs of `series` failing `is_ok`; None is allowed if `nullable`."""
+    return [(i, value) for i, value in series.items()
+            if not (value is None and nullable) and not is_ok(value)]
+
+def _parses_as(aType, value):
+    try:
+        aType(value)
+        return True
+    except:
+        return False
+
+# The function names appear in clean_table's messages ("failed data type check with function ...")
+def _is_bool(value):
+    return isinstance(value, (bool, np.bool_)) or (isinstance(value, str) and value.lower() in _Bool)
+
 def _check_bool(series, nullable):
-    bad = []
-
-    for i, value in series.items():
-        if value is None and nullable:
-            continue
-
-        if not isinstance(value, (bool, np.bool_)) and (not isinstance(value, str) or value.lower() not in _Bool):
-            bad.append((i, value))
-
-    return bad
+    return _bad_values(series, nullable, _is_bool)
 
 def _check_str(series, nullable):
-    bad = []
-
-    for i, value in series.items():
-        if value is None and nullable:
-            continue
-
-        if not isinstance(value, str):
-            bad.append((i, value))
-
-    return bad
-
-def _check_type(series, aType, nullable):
-    bad = []
-
-    for i, value in series.items():
-        if value is None and nullable:
-            continue
-        try:
-            aType(value)
-        except:
-            bad.append((i, value))
-
-    return bad
+    return _bad_values(series, nullable, lambda value: isinstance(value, str))
 
 def _check_float(series, nullable):
-    return _check_type(series, float, nullable)
+    return _bad_values(series, nullable, lambda value: _parses_as(float, value))
 
 def _check_int(series, nullable):
-    return _check_type(series, int, nullable)
+    return _bad_values(series, nullable, lambda value: _parses_as(int, value))
 
 _check_fns = {
     'int'            : _check_int,
@@ -84,9 +67,7 @@ def _extract_name(path):
     :param path: (str) a pathname
     :return: (str) return the basename of the path up to the first '.', if any.
     """
-    basename = os.path.basename(path)
-    parts = basename.split('.')
-    return parts[0]
+    return os.path.basename(path).split('.')[0]
 
 # we have a set of valid inputs, but also want to allow null
 # we have a referenced table and referenced field, but also want to add additional valid options to it (less critical)
@@ -122,11 +103,7 @@ class ValidationInfo(object):
             self.values = list(map(_extract_name, paths))
 
         elif ref_tbl and ref_col:
-            self.values = []
-            for tbl_name, col_name in [(ref_tbl, ref_col), (ref_tbl2, ref_col2), (ref_tbl3, ref_col3)]:
-                if not (tbl_name and col_name):
-                    continue
-
+            for tbl_name, col_name in self.ref_pairs():
                 try:
                     tbl = db.get_table(tbl_name)
                 except CsvdbException:
@@ -171,6 +148,11 @@ class ValidationInfo(object):
             return 'dtype'
         return None
 
+    def ref_pairs(self):
+        """The (table, column) pairs this rule references, in order, skipping blank ones."""
+        pairs = [(self.ref_tbl, self.ref_col), (self.ref_tbl2, self.ref_col2), (self.ref_tbl3, self.ref_col3)]
+        return [(tbl, col) for tbl, col in pairs if tbl and col]
+
     def refs_str(self):
         """
         'TBL.col or TBL2.col [or TBL3.col]' for reference rules, the folder name
@@ -178,10 +160,7 @@ class ValidationInfo(object):
         """
         if self.folder:
             return '{} folder'.format(self.folder)
-        pairs = [(self.ref_tbl, self.ref_col), (self.ref_tbl2, self.ref_col2),
-                 (self.ref_tbl3, self.ref_col3)]
-        refs = ' or '.join('{}.{}'.format(rt, rc) for rt, rc in pairs if rt and rc)
-        return refs or None
+        return ' or '.join('{}.{}'.format(tbl, col) for tbl, col in self.ref_pairs()) or None
 
     def rule_text(self):
         """Human-readable statement of the rule, for UIs and generated prompts."""

@@ -28,6 +28,7 @@ setup(
     install_requires=[
         "pandas",
         "polars",
+        "pyarrow",
         "zstandard",
     ],
     url='https://github.com/EvolvedEnergyResearch/csvdb',

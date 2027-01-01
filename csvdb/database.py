@@ -46,34 +46,6 @@ SPACES_PATTERN = re.compile(r'\s\s+')
 # case-insensitive match of compressed (*.gz / *.zst) files
 ZIP_PATTERN = re.compile(r'.*\.(gz|zst)$', re.IGNORECASE)
 
-def getResource(pkg_name, rel_path):
-    """
-    Extract a resource (e.g., file) from the given relative path in
-    the named package.
-
-    :param pkg_name: (str) the name of the package to read from
-    :param rel_path: (str) a path relative to the package
-    :return: the file contents
-    """
-    import pkgutil
-
-    contents = pkgutil.get_data(pkg_name, rel_path)
-    return contents.decode('utf-8')
-
-def resourceStream(pkg_name, rel_path):
-    """
-    Return a stream on the resource found on the given path relative
-    to package pkg_name.
-
-    :param pkg_name: (str) the name of the package to read from
-    :param rel_path: (str) a path relative to the given package
-    :return: (file-like stream) a file-like buffer opened on the desired resource.
-    """
-    import io
-
-    text = getResource(pkg_name, rel_path)
-    return io.StringIO(str(text))
-
 class CsvMetadata(object):
     __slots__ = ['table_name', 'data_table', 'key_col', 'has_key_col', 'attr_cols',
                  'df_cols', 'df_value_col', 'df_filters', 'drop_cols', 'lowcase_cols']
@@ -277,7 +249,6 @@ class CsvDatabase(object):
         self.metadata = {md.table_name : md for md in metadata}     # convert the list to a dict
         self.table_objs  = {}        # dict of table instances keyed by name
         self.table_names = {}        # all known table names
-        self.text_maps   = {}        # dict by table name of dicts by id of text mapping tables
 
         self.tables_without_classes = tables_without_classes or []
         self.tables_to_ignore = tables_to_ignore or []
@@ -342,72 +313,29 @@ class CsvDatabase(object):
         try:
             return self.table_objs[name]
         except KeyError:
-            metadata = self.metadata.get(name, CsvMetadata(name))
-            tbl = CsvTable(self, name, metadata, self.output_tables, self.compile_sensitivities, mapped_cols=self.mapped_cols, filter_columns=filter_columns)
+            tbl = CsvTable(self, name, self.table_metadata(name), self.output_tables, self.compile_sensitivities, mapped_cols=self.mapped_cols, filter_columns=filter_columns)
             self.table_objs[name] = tbl
-            if hasattr(tbl.data,'index') and ('weather_datetime' in tbl.data.index.names):
-                if self.weather_datetime_filter is not None:
-                    tbl.data = tbl.data[tbl.data.index.get_level_values('weather_datetime').isin(self.weather_datetime_filter)]
-            if hasattr(tbl.data,'index') and 'year' in tbl.data.index.names:
-                if self.year_filter is not None:
-                    tbl.data = tbl.data[tbl.data.index.get_level_values('year').isin(self.year_filter)]
-
+            for level, keep in (('weather_datetime', self.weather_datetime_filter), ('year', self.year_filter)):
+                if keep is not None and hasattr(tbl.data, 'index') and level in tbl.data.index.names:
+                    tbl.data = tbl.data[tbl.data.index.get_level_values(level).isin(keep)]
             return tbl
 
     def tables_with_classes(self, include_on_demand=False):
-        exclude = self.tables_without_classes
-
-        # Don't create classes for excluded tables; these are rendered as DataFrames only
-        tables = [name for name in self.get_table_names() if name not in exclude]
+        # Tables without classes are rendered as DataFrames only
         data_tables = [name for name, md in self.metadata.items() if md.data_table]
-
-        ignore = data_tables + self.tables_to_ignore
-        result = sorted(list(set(tables) - set(ignore)))
-        return result
+        ignore = set(self.tables_without_classes) | set(data_tables) | set(self.tables_to_ignore)
+        return sorted(set(self.get_table_names()) - ignore)
 
     def get_row_from_table(self, name, key_col, key, scenario=None, raise_error=True, **filters):
         tbl = self.get_table(name)
         tup = tbl.get_row(key_col, key, scenario=scenario, raise_error=raise_error, **filters)
         return tup
 
-    # Deprecated?
-    def get_rows_from_table(self, name, key_col, key, scenario=None, raise_error=True):
-        tbl = self.get_table(name)
-        tups = tbl.get_row(key_col, key, scenario=scenario, allow_multiple=True, raise_error=raise_error)
-        return tups
-
     def get_table_names(self):
         return self.file_map.keys()
 
     def get_columns(self, table):
-        tbl = self.get_table(table)
-        if tbl:
-            return tbl.get_columns()
-
-        # Otherwise, return the column headers from the file
-        pathname = self.file_for_table(table)
-        if str(pathname).endswith('.parquet'):
-            from .table import parquet_column_order
-            return parquet_column_order(pathname) or list(pl.read_parquet_schema(pathname))
-        with open(pathname, 'r') as f:
-            headers = f.readline().strip()
-        result = headers.split(',')
-        return result
-
-    @staticmethod
-    def find_col(table_name, exceptions, candidates, cols):
-        col = exceptions.get(table_name)
-        if col:
-            return col
-
-        for col in candidates:
-            if col in cols:
-                return col
-        return None
-
-    def get_key_col(self, table_name):
-        md = self.table_metadata(table_name)
-        return md.key_col
+        return self.get_table(table).get_columns()
 
     def create_file_map(self):
         pathname = self.pathname
@@ -463,17 +391,11 @@ class CsvDatabase(object):
 
     @staticmethod
     def check_value_list(series, values):
-        bad = []
-
-        if len(series) == 0:
-            return None
-
-        # this doesn't work when it's lower case, we actually want to match case, whatever that case may be
-        # values = [val.lower() if val and isinstance(val, str) else val for val in values]
-
+        """(row label, value) pairs of `series` whose value is not in `values`, compared case-sensitively."""
         comparable = CsvDatabase.comparable_value
         valid = {comparable(val) for val in values}
 
+        bad = []
         for val in series.unique():
             if comparable(val) not in valid:
                 bad += [(i, val) for i in series[series == val].index]
@@ -495,7 +417,7 @@ class CsvDatabase(object):
         """
         # If there are implicit or explicit values, check against them
         if val_info.values:
-            bad = CsvDatabase.check_value_list(col_series, val_info.values) or []
+            bad = CsvDatabase.check_value_list(col_series, val_info.values)
             # unless the column is declared not_null, empty cells are legal
             if bad and not val_info.not_null:
                 bad = [(i, value) for i, value in bad if value is not None]
@@ -564,73 +486,6 @@ class CsvDatabase(object):
                 print('Possible error when filtering for csvd file {}'.format(filepath))
             new_data.to_csv(filepath, index=False, compression='infer')
 
-    def validate_table(self, tbl_name, val_dict, data=None):
-        """
-        Run the per-column validation checks of clean_table over one table, without
-        modifying anything: no trimming, no dropping of empty rows/columns, no orphan
-        deletion, no writing. Intended for tools that report problems to a user.
-
-        :param tbl_name: (str) the name of the table to check
-        :param val_dict: (Dict) validation dictionary loaded from validation.csv
-        :param data: (pandas.DataFrame) data to check instead of the table's own
-        :return: (list of dict) one record per failing column, with keys:
-            'column' (str), 'kind' (one of 'reference', 'values', 'dtype'),
-            'refs' (list of 'table.column' strings the values must come from),
-            'rule' (str) a human-readable description of what was checked, and
-            'bad' (list of (row_label, value)) the offending rows.
-        """
-        tbl = self.get_table(tbl_name)
-        df = tbl.data if data is None else data
-
-        records = []
-
-        if df is None or len(df) == 0:
-            return records
-
-        for col_name in df:
-            # Prefer the more specific (table, column) over generic column spec
-            val_info = val_dict.get((tbl_name, col_name)) or val_dict.get(('', col_name))
-            if not val_info:
-                continue
-
-            values = val_info.values
-            type_func = val_info.type_func
-
-            # If there are implicit or explicit values, check against them
-            if values:
-                bad = self.check_value_list(df[col_name], values)
-            # Otherwise, if there's a type-checking function, call that
-            elif type_func:
-                bad = type_func(df[col_name], not val_info.not_null)
-            else:
-                continue
-
-            if not bad:
-                continue
-
-            refs = ['{}.{}'.format(ref_tbl, ref_col)
-                    for ref_tbl, ref_col in [(val_info.ref_tbl, val_info.ref_col),
-                                             (val_info.ref_tbl2, val_info.ref_col2),
-                                             (val_info.ref_tbl3, val_info.ref_col3)]
-                    if ref_tbl and ref_col]
-
-            if refs:
-                kind = 'reference'
-                rule = 'values must appear in ' + ' or '.join(refs)
-            elif values:
-                kind = 'values'
-                shown = values if len(values) <= 5 else values[:2] + ['...'] + values[-2:]
-                rule = 'values must be one of {}'.format(shown)
-            else:
-                kind = 'dtype'
-                rule = 'values must pass data type check {}{}'.format(
-                    type_func.__name__, '' if val_info.not_null else ' (or be empty)')
-
-            records.append({'column': col_name, 'kind': kind, 'refs': refs,
-                            'rule': rule, 'bad': list(bad)})
-
-        return records
-
     def clean_table(self, tbl_name, val_dict, counts,
                     data=None,
                     check_unique=True,
@@ -647,8 +502,6 @@ class CsvDatabase(object):
             otherwise a list of messages describing what was found or changed. These are separate since
             some errors can't be fixed automatically, so they are just reported.
         """
-        import six
-
         fixable = False
         pathname = self.file_map[tbl_name]
 
@@ -658,8 +511,6 @@ class CsvDatabase(object):
         msgs = []
 
         if len(df) == 0:
-            # too verbose:
-            # msgs.append("\nSkipping empty table {}".format(tbl_name))
             return (fixable, msgs)
 
         if check_unique:
@@ -699,7 +550,7 @@ class CsvDatabase(object):
 
             if trim_blanks:
                 for idx, value in col_series.items():
-                    if isinstance(value, six.string_types):
+                    if isinstance(value, str):
                         stripped = re.sub(SPACES_PATTERN, ' ', value.strip())
                         if value != stripped:
                             trim_count += 1
@@ -740,9 +591,7 @@ class CsvDatabase(object):
                             reported_bad_values.add(value)
 
                         if ref_tbl and ref_col:   # values come from referenced column
-                            refs = ' or '.join('{}.{}'.format(rt, rc) for rt, rc in
-                                               [(ref_tbl, ref_col), (val_info.ref_tbl2, val_info.ref_col2),
-                                                (val_info.ref_tbl3, val_info.ref_col3)] if rt and rc)
+                            refs = ' or '.join('{}.{}'.format(rt, rc) for rt, rc in val_info.ref_pairs())
                             msgs.append("    Value '{}' at line {} not found in reference column {}".format(
                                 value, i + 2, refs))  # +1 for header; +1 to translate 0 offset
 
@@ -923,13 +772,9 @@ class CsvDatabase(object):
 
         if include_shapes:
             # Add shape tables to metadata
-            shapes_file_map = ShapeDataMgr.create_file_map(dbdir, self.supplemental_shape_db_path)
-            metadata = self.metadata
-            for tbl_name in shapes_file_map.keys():
-                metadata[tbl_name] = CsvMetadata(tbl_name, data_table=True)
-
-            # TBD: is this necessary here?
             # Assume all shape tables are "data tables", i.e., no "name" column is expected
+            for tbl_name in ShapeDataMgr.create_file_map(dbdir, self.supplemental_shape_db_path):
+                self.metadata[tbl_name] = CsvMetadata(tbl_name, data_table=True)
             self.shapes.load_all(verbose=True)
 
         val_dict = self.read_validation_csv(pkg_name)
@@ -947,9 +792,6 @@ class CsvDatabase(object):
 
         CsvDatabase.clear_cached_database()
 
-    def set_pkg_name(self, pkg_name):
-        self.pkg_name = pkg_name
-
     def read_validation_csv(self, pkg_name=None, use_cache=True):
         """
         Read and parse {package_dir}/etc/validation.csv. If pkg_name is not
@@ -960,6 +802,8 @@ class CsvDatabase(object):
         return it. Otherwise, read it from the designated package, and
         if use_cache is True, store it in the CsvDatabase instance.
         """
+        import io
+        import pkgutil
         from .check import ValidationInfo
 
         if use_cache and self.val_dict:
@@ -969,29 +813,28 @@ class CsvDatabase(object):
         if not pkg_name:
             raise CsvdbException("read_validation_csv: a package name was not provided as an argument or in the CsvDatabase instance")
 
-        extra_inputs = 'additional_valid_inputs'
+        # in the order of ValidationInfo's arguments
         col_names = ['table_name', 'column_name', 'not_null', 'linked_column', 'dtype', 'folder',
                      'referenced_table', 'referenced_field', 'referenced_table2', 'referenced_field2',
-                     'referenced_table3', 'referenced_field3', 'cascade_delete', extra_inputs]
+                     'referenced_table3', 'referenced_field3', 'cascade_delete', 'additional_valid_inputs']
         col_set = set(col_names)
 
         # optional columns: packages may omit these entirely
         optional_col_set = {'referenced_table3', 'referenced_field3'}
 
-        f = resourceStream(pkg_name, 'etc/validation.csv')
-        rows = [row for row in csv.reader(f)]
+        text = pkgutil.get_data(pkg_name, 'etc/validation.csv').decode('utf-8')
+        rows = list(csv.reader(io.StringIO(text)))
 
         # column names
         names = [name for name in rows[0] if (name and not name.startswith('_c_'))]  # drop empty/generic col names
         count = len(names)
 
         name_set = set(names)
-        if name_set != col_set:
-            if name_set - col_set - optional_col_set:
-                raise ValidationFormatError('Unknown validation columns: {}'.format(name_set - col_set - optional_col_set))
+        if name_set - col_set - optional_col_set:
+            raise ValidationFormatError('Unknown validation columns: {}'.format(name_set - col_set - optional_col_set))
 
-            if col_set - name_set - optional_col_set:
-                raise ValidationFormatError('Missing validation columns: {}'.format(col_set - name_set - optional_col_set))
+        if col_set - name_set - optional_col_set:
+            raise ValidationFormatError('Missing validation columns: {}'.format(col_set - name_set - optional_col_set))
 
         # positions are read by name so optional columns can appear in any order
         col_pos = {name: idx for idx, name in enumerate(names)}
@@ -1000,25 +843,16 @@ class CsvDatabase(object):
         val_dict = OrderedDict()
 
         for row in rows[1:]:    # skip column names
-            def value(name):
-                pos = col_pos.get(name)
-                return row[pos] if pos is not None else ''
-
-            (table_name, column_name, not_null, linked_column, dtype, folder,
-             referenced_table, referenced_field, referenced_table2, referenced_field2,
-             referenced_table3, referenced_field3, cascade_delete, extra) = map(value, col_names)
+            fields = [row[col_pos[name]] if name in col_pos else '' for name in col_names]
 
             # convert "additional inputs" col into a list of strings of all non-empty values
             # from trailing, unnamed or generic (_c_NN) columns. If initial value is '', convert
             # to an empty list so value is always a list.
+            extra = fields.pop()
             extra_values = ([extra] + [value for value in row[count:] if value != '']) if extra else []
 
-            obj = ValidationInfo(self, table_name, column_name, not_null, linked_column, dtype, folder,
-                                 referenced_table, referenced_field, referenced_table2, referenced_field2,
-                                 referenced_table3, referenced_field3, cascade_delete, extra_values)
-
-            key = (table_name, column_name)
-            val_dict[key] = obj
+            table_name, column_name = fields[:2]
+            val_dict[(table_name, column_name)] = ValidationInfo(self, *fields, extra_values)
 
         if use_cache:
             self.val_dict = val_dict
@@ -1059,8 +893,6 @@ class CsvDatabase(object):
         """
         val_dict = self.read_validation_csv(pkg_name)
 
-        # Try to get info on the specific table, if available, or fall back to generic column info
-        val_info = val_dict.get((tbl_name, column_name)) or val_dict.get(('', column_name))
-
+        val_info = self._validation_info(val_dict, tbl_name, column_name)
         return val_info.values if val_info else None
 

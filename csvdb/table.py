@@ -6,6 +6,9 @@ import logging
 import pandas as pd
 import numpy as np
 import polars as pl
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import pdb
 import re
 import time
@@ -14,16 +17,26 @@ import sys
 import pickle
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 from .error import *
 from .utils import filter_query, register_row_index
 
 _CACHE_FORMAT = 1
 
+# threads used to parse the files of a multi-file (.csvd) table
+_READ_THREADS = min(8, os.cpu_count() or 1)
+
 
 def _read_output_csv_polars(fn):
     """Parse one output-table CSV with polars and return a pandas DataFrame equivalent to
-    ``pd.read_csv(..., na_values='')``. polars ``read_csv`` is ~2x faster than pandas.
+    ``pd.read_csv(..., na_values='')``. See ``_read_output_polars_frame``."""
+    return _read_output_polars_frame(fn).to_pandas()
+
+
+def _read_output_polars_frame(fn):
+    """Parse one output-table CSV with polars (the frame ``_read_output_csv_polars`` converts to
+    pandas). polars ``read_csv`` is ~2x faster than pandas.
 
     Raises to signal the caller to fall back to pandas. We deliberately fall back for files
     whose header polars names differently from pandas (blank headers -> pandas 'Unnamed: N';
@@ -45,7 +58,7 @@ def _read_output_csv_polars(fn):
     # headers); downstream strips column names, so compare stripped.
     if [c.strip() for c in pldf.columns] != [str(c).strip() for c in pd_cols]:
         raise ValueError("header columns differ from pandas; deferring to pandas")
-    return pldf.to_pandas()
+    return pldf
 
 # Parquet metadata key holding a table's column order as a JSON list (RIO's writer sets it).
 # A table's index is its non-value columns in column order, and RIO reads the index levels by
@@ -76,6 +89,153 @@ def _read_parquet(fn):
                              if dtype in (pl.Categorical, pl.Enum))
     return pldf.to_pandas()
 
+# --- output tables without a Python string per row -------------------------------------------
+# An output table's frame is its non-value columns as a sorted MultiIndex over one 'value' column.
+# The general path builds it from a pandas frame with an object column per string key (one Python
+# str per row: 9.7M rows x 6 keys for RIO's w_ELECTRICITY_SHAPE, ~6 GB transient) and then
+# set_index/sort_index. The route below reads the key columns as Arrow dictionaries (Parquet) or
+# dictionary-encodes polars' string buffers (CSV), so only the distinct strings become Python
+# objects, and assembles the same MultiIndex from codes:
+#   - levels: the sorted distinct values of each column, which is what set_index gives (its
+#     factorize sorts them); strings as an object Index of str, numbers in their own dtype;
+#   - row order: a stable lexsort of the codes, which is what sort_index does on those levels
+#     (rows with equal keys keep their file order);
+#   - then the same NaN -> None conversion (`_nan_to_none`) the general path applies.
+# Tables outside what this reproduces exactly (nulls in a key, NaN in a float key, a sensitivity
+# column, fewer than two keys, other types, no 'value' column) return None and take the general path.
+
+def _is_arrow_string(t):
+    return pa.types.is_string(t) or pa.types.is_large_string(t) or \
+        (hasattr(pa.types, 'is_string_view') and pa.types.is_string_view(t))
+
+
+def _arrow_key_codes(col):
+    """(codes, level) of one key column: level is the sorted distinct values, codes index it."""
+    t = col.type
+    if pa.types.is_dictionary(t):
+        if not _is_arrow_string(t.value_type):
+            return None
+    elif _is_arrow_string(t):
+        col = pc.dictionary_encode(col)
+    elif pa.types.is_integer(t) or pa.types.is_floating(t):
+        v = col.to_numpy()
+        if v.dtype.kind == 'f' and np.isnan(v).any():
+            return None
+        level, codes = np.unique(v, return_inverse=True)
+        return codes.astype(np.int32), pd.Index(level)
+    else:
+        return None
+    if col.num_chunks > 1:
+        col = col.unify_dictionaries()
+    chunks = col.chunks
+    if not chunks:
+        return np.zeros(0, dtype=np.int32), pd.Index([], dtype=object)
+    indices = np.concatenate([ch.indices.to_numpy(zero_copy_only=False) for ch in chunks])
+    distinct = np.array(chunks[0].dictionary.to_pylist(), dtype=object)
+    used = np.unique(indices)
+    # code point order, as Python compares str (and as set_index's factorize sorts them)
+    text = distinct[used].astype(str)
+    sort = np.argsort(text, kind='stable')
+    text = text[sort]
+    if len(text) > 1 and not (text[1:] != text[:-1]).all():
+        return None     # a dictionary repeating a value: leave it to the general path
+    used = used[sort]
+    remap = np.empty(len(distinct), dtype=np.int32)
+    remap[used] = np.arange(len(used), dtype=np.int32)
+    return remap[indices], pd.Index(distinct[used], dtype=object)
+
+
+def _indexed_output_frame(table, idx_cols):
+    """The output-table frame of a pyarrow Table whose columns are `idx_cols` plus 'value', or
+    None when the general path must build it (see the note above)."""
+    if len(idx_cols) < 2 or SENSITIVITY_COL in idx_cols:
+        return None
+    value = table.column('value')
+    if value.null_count or not (pa.types.is_float64(value.type) or pa.types.is_int64(value.type)):
+        return None
+    levels, codes = [], []
+    for c in idx_cols:
+        col = table.column(c)
+        if col.null_count:
+            return None
+        kc = _arrow_key_codes(col)
+        if kc is None:
+            return None
+        codes.append(kc[0])
+        levels.append(kc[1])
+    order = np.lexsort(codes[::-1])
+    values = value.to_numpy()[order]
+    index = pd.MultiIndex(levels=levels, codes=[c[order] for c in codes], names=idx_cols,
+                          verify_integrity=False)
+    del codes
+    return _nan_to_none(pd.DataFrame({"value": values}, index=index))
+
+
+def _read_output_indexed(fn, filter_columns):
+    """An output table's finished frame and its column order (filtered columns included, as the
+    general path sees them) read through the route above, or None to take the general path."""
+    if fn.endswith('.parquet'):
+        order = parquet_column_order(fn)
+        if order is None or any(c != c.strip() for c in order):
+            return None
+        schema = pq.read_schema(fn)
+        if sorted(order) != sorted(schema.names):
+            return None   # the general path raises the error
+        cols = [c for c in order if c not in filter_columns]
+        if 'value' not in cols:
+            return None
+        strings = [c for c in cols if _is_arrow_string(schema.field(c).type)]
+        table = pq.read_table(fn, columns=cols, read_dictionary=strings)
+    elif fn.endswith(('.csv', '.csv.gz')):
+        try:
+            pldf = _read_output_polars_frame(fn)
+        except Exception:
+            return None   # the general path falls back to pandas
+        order = [c.strip() for c in pldf.columns]
+        if len(set(order)) != len(order):
+            return None
+        pldf.columns = order
+        cols = [c for c in order if c not in filter_columns]
+        if 'value' not in cols:
+            return None
+        table = pldf.select(cols).to_arrow()
+        del pldf
+    else:
+        return None
+    frame = _indexed_output_frame(table, [c for c in cols if c != 'value'])
+    del table
+    pa.default_memory_pool().release_unused()
+    return None if frame is None else (frame, order)
+
+
+def _box_floats_once(values):
+    """A float64 array as the object array `replace({np.nan: None})` makes of it (a Python float
+    per value, None for NaN), with one float object per distinct value instead of one per row.
+    Distinct means distinct bits, so -0.0 and 0.0 stay apart."""
+    codes, distinct = pd.factorize(values.view(np.int64))
+    boxed = np.empty(len(distinct), dtype=object)
+    boxed[:] = distinct.view(np.float64).tolist()
+    out = boxed[codes]
+    out[np.isnan(values)] = None
+    return out
+
+
+def _nan_to_none(df):
+    """`df.replace({np.nan: None})`, whose float columns come back as object columns of Python
+    floats with None for NaN (every float column of a block holding any NaN, as pandas upcasts
+    the block). Each such column is boxed again with one float object per distinct value (a
+    table's year, vintage and value columns repeat a few values over millions of rows), so it
+    holds a pointer per row instead of a pointer and a 24-byte float. Same values, types and
+    dtypes as replace gives."""
+    out = df.replace({np.nan: None})
+    for i, (before, after) in enumerate(zip(df.dtypes.values, out.dtypes.values)):
+        if before == np.float64 and after == object:
+            # written into replace's own array (isetitem would split the block, and the rest
+            # of it would keep the replaced column's floats alive)
+            out.iloc[:, i] = _box_floats_once(df.iloc[:, i].to_numpy())
+    return out
+
+
 # This string is inserted into sensitivity columns when value == None,
 # to allow sensitivity to be used in dataframe indices.
 REF_SENSITIVITY = '_reference_'
@@ -83,12 +243,6 @@ REF_SENSITIVITY = '_reference_'
 SENSITIVITY_COL = 'sensitivity'
 
 Verbose = False
-
-_bad_chars = re.compile('[.: ]+')
-
-def clean_col_name(name):
-    'Replace problematic chars in column names with underscores'
-    return re.sub(_bad_chars, '_', name)
 
 class CsvTable(object):
     def __init__(self, db, tbl_name, metadata, output_table, compile_sensitivities, mapped_cols=None, filter_columns=None):
@@ -132,13 +286,14 @@ class CsvTable(object):
         if missing:
             raise CsvdbException("Table {}: cols {} are not present in table".format(tbl_name, sorted(missing)))
 
-    def _compute_output_metadata(self):
+    def _compute_output_metadata(self, columns=None):
         md = self.metadata
         if md.data_table:
             return
 
         # tbl_name = self.name
-        all_cols =  [x for x in self.get_columns() if x not in self.filter_columns]
+        columns = self.get_columns() if columns is None else columns
+        all_cols =  [x for x in columns if x not in self.filter_columns]
         md.key_col = None
         md.df_value_col = ['value']
         md.df_cols = all_cols
@@ -246,10 +401,19 @@ class CsvTable(object):
         if type(filename) is not list:
             filename = [filename]
 
-        dfs = []
-        for fn in filename:
-            if not fn.endswith(('.gz', '.zst', '.csv', '.parquet')):
-                continue
+        # an output table from one file, read without a Python string per row when it qualifies
+        if (self.output_table and not self.compile_sensitivities and len(filename) == 1
+                and not self.metadata.data_table):
+            try:
+                indexed = _read_output_indexed(filename[0], self.filter_columns)
+            except OSError:
+                indexed = None      # the general path below waits and retries
+            if indexed is not None:
+                self.data, columns = indexed
+                self._compute_output_metadata(columns)
+                return
+
+        def read_file(fn):
             wait = 1
             while True:
                 try:
@@ -275,8 +439,7 @@ class CsvTable(object):
                         else:
                             with open(fn, 'r', encoding='utf-8', errors='replace') as f:
                                 parsed = pd.read_csv(f, index_col=None, converters=converters, na_values='', low_memory=False)
-                    dfs.append(parsed)
-                    break
+                    return parsed
                 except (OSError, pd.errors.EmptyDataError) as e:
                     if wait<=7200:
                         print('Pausing {} seconds. Error: "{}" when reading path: {}'.format(wait, e, fn))
@@ -284,6 +447,17 @@ class CsvTable(object):
                         wait *= 2
                     else:
                         raise
+
+        filename = [fn for fn in filename if fn.endswith(('.gz', '.zst', '.csv', '.parquet'))]
+        # The files of a .csvd directory are parsed independently, so several are parsed at
+        # once: pandas' C parser releases the GIL while it tokenizes. Each file is parsed
+        # exactly as before and the frames are concatenated in file order.
+        workers = min(len(filename), _READ_THREADS)
+        if workers > 1:
+            with ThreadPoolExecutor(workers) as pool:
+                dfs = list(pool.map(read_file, filename))
+        else:
+            dfs = [read_file(fn) for fn in filename]
 
         unique_columns_tups = set([tuple(df.columns) for df in dfs])
         if len(unique_columns_tups) > 1:
@@ -347,7 +521,7 @@ class CsvTable(object):
             df = df.drop_duplicates()
 
         # self.data = df = df.where(~pd.isnull(df), other=None) # this no longer works: https://stackoverflow.com/questions/14162723/replacing-pandas-or-numpy-nan-with-a-none-to-use-with-mysqldb
-        self.data = df = df.replace({np.nan: None})
+        self.data = df = _nan_to_none(df)
 
         drop_cols = [x for x in self.filter_columns if x in self.data.columns]
         if drop_cols:
@@ -415,21 +589,3 @@ class CsvTable(object):
 
     def get_columns(self):
         return list(self.data.columns)
-
-    def get_dataframe(self, key_value, copy=True):
-        """
-        Return a DataFrame holding all rows from the underlying DataFrame
-        for which the key column equals the given key_value. By default, a
-        copy of the data is returned. If copy == False, a view slice of the
-        underlying DataFrame is returned.
-
-        :param key_value: (str) key value to use to identify rows to return
-        :param copy: (bool) whether to return a copy or a slice of the underlying data
-        :return: (DataFrame) either a copy of the rows found, or a slice of the table's
-           underlying DataFrame
-        """
-        df = self.data
-        key_col = self.db.get_key_col(self.name)
-        result = df.query("%s == %r" % (key_col, key_value))
-        return result.copy(deep=True) if copy else result
-

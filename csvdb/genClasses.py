@@ -51,19 +51,10 @@ class ClassGenerator(object):
         stream.write('class {}({}):\n'.format(class_name, base_class))
         stream.write('    _instances_by_key = {}\n')
 
-        db = self.db
-        # if table == 'DEMAND_SERVICE_DEMAND':
-        #     import pdb
-        #     pdb.set_trace()
-
-        tbl = db.get_table(table)
-        md = tbl.metadata
-
         # Default values are computed in CsvTable.__init__()
-        key_col     = md.key_col
-        attr_cols   = md.attr_cols
-        df_cols     = md.df_cols
-        df_filters  = md.df_filters
+        md = self.db.get_table(table).metadata
+        key_col   = md.key_col
+        attr_cols = md.attr_cols
 
         stream.write('    _table_name = "{}"\n'.format(table))
         stream.write('    _key_col = {!r}\n'.format(key_col))  # save as a class variable
@@ -77,17 +68,12 @@ class ClassGenerator(object):
 
         sorted_attrs = sorted(attr_cols)
         write_class_var('_cols', sorted_attrs)
-        write_class_var('_df_cols', df_cols)
-        write_class_var('_df_filters', df_filters)
+        write_class_var('_df_cols', md.df_cols)
+        write_class_var('_df_filters', md.df_filters)
 
         # We try 2 variants of data table names before giving up
-        data_table = table + 'Data'
-        if data_table not in self.all_tables:
-            data_table = table + 'NewData'
-            if data_table not in self.all_tables:
-                data_table = ''
-
-        stream.write('    _data_table_name = {!r}\n'.format(str(data_table) or None))
+        data_table = next((name for name in (table + 'Data', table + 'NewData') if name in self.all_tables), None)
+        stream.write('    _data_table_name = {!r}\n'.format(data_table))
         stream.write('\n')
 
         params = [col + '=None' for col in sorted_attrs]
@@ -135,12 +121,10 @@ class ClassGenerator(object):
 
         stream.write(StartOfFile.format(superclassModule=self.superclassModule, superclassName=self.superclassName))
 
-        db = self.db
-
         # filter out tables that don't need classes
-        tables = self.tables = db.tables_with_classes(include_on_demand=True)
+        self.tables = self.db.tables_with_classes(include_on_demand=True)
 
-        for name in tables:
+        for name in self.tables:
             self.generateClass(stream, name)
 
         sys.stderr.write('Generated {} classes\n'.format(len(self.generated)))

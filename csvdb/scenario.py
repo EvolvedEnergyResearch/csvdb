@@ -1,5 +1,4 @@
 
-import pdb
 import os
 from .error import ScenarioFileError, CsvdbException
 from .data_object import get_database
@@ -19,9 +18,7 @@ class CsvdbFilter(object):
         self.sens_value  = sens_value
         self.constraints = constraints or []
 
-        db = get_database()
-        md = db.table_metadata(table_name)
-        self.key_col = md.key_col
+        self.key_col = get_database().table_metadata(table_name).key_col
 
 
 class AbstractScenario(object):
@@ -61,11 +58,16 @@ class AbstractScenario(object):
 
         self.load()        # N.B. subclass responsibility to provide this
 
+    def __deepcopy__(self, memo):
+        # A scenario is the run's shared selection of sensitivities and measures. Every
+        # DataObject holds it, so copying a DataObject copied the whole scenario with it
+        # (~12 ms each in EP, 8 s of subsector setup on hpuc). The copy shares it instead.
+        return self
+
     @classmethod
     def filepath(cls, filename, dirpath, ext):
         filename += ('' if filename.endswith(ext) else ext)
-        pathname = os.path.join(dirpath, filename)
-        return pathname
+        return os.path.join(dirpath, filename)
 
     def load(self):
         raise CsvdbException("Called AbstractScenario's 'load' method; must be defined in a subclass.")
@@ -74,12 +76,8 @@ class AbstractScenario(object):
         """
         Add a CsvdbFilter instance to the filter_dict's list for the referenced table.
         """
-        constraints = tuple(filter.constraints) or None
-
-        key = (filter.key_value, constraints)
-        if filter.table_name not in self.filter_dict:
-            self.filter_dict[filter.table_name] = {}
-        self.filter_dict[filter.table_name][key] = filter.sens_value
+        key = (filter.key_value, tuple(filter.constraints) or None)
+        self.filter_dict.setdefault(filter.table_name, {})[key] = filter.sens_value
 
     def get_sensitivity(self, table_name, key_value, **filters):
         """
@@ -88,9 +86,5 @@ class AbstractScenario(object):
         """
         if table_name not in self.filter_dict:
             return None
-        sorted_constraints = tuple((key, filters[key]) for key in sorted(filters.keys())) or None
-        lookup_key = (key_value, sorted_constraints)
-        filt = self.filter_dict[table_name]
-
-        sens_value = filt.get(lookup_key, None)
-        return sens_value
+        sorted_constraints = tuple((key, filters[key]) for key in sorted(filters)) or None
+        return self.filter_dict[table_name].get((key_value, sorted_constraints))

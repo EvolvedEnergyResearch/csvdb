@@ -10,50 +10,6 @@ from .table import SENSITIVITY_COL, REF_SENSITIVITY
 from .utils import filter_query, ensure_tuple
 
 
-class StringMap(object):
-    """
-    A simple class to map strings to integer IDs and back again.
-    """
-    instance = None
-
-    @classmethod
-    def getInstance(cls):
-        if not cls.instance:
-            cls.instance = cls()
-
-        return cls.instance
-
-    def __init__(self):
-        self.text_to_id = {}  # maps text to integer id
-        self.id_to_text = {}  # maps id back to text
-        self.next_id = 1  # the next id to assign
-
-    def store(self, text):
-        # If already known, return it
-        id = self.get_id(text, raise_error=False)
-        if id is not None:
-            return id
-
-        id = self.next_id
-        self.next_id += 1
-
-        self.text_to_id[text] = id
-        self.id_to_text[id] = text
-        return id
-
-    def get_id(self, text, raise_error=True):
-        return self.text_to_id[text] if raise_error else (None if id is None else self.text_to_id.get(text, None))
-
-    def get_text(self, id, raise_error=True):
-        return self.id_to_text[id] if raise_error else (None if id is None else self.id_to_text.get(id, None))
-
-
-def str_to_id(text):
-    obj = StringMap.getInstance()
-    id = obj.store(text)
-    return id
-
-
 def get_database(pathname=None):
     return CsvDatabase.get_database(pathname)
 
@@ -93,12 +49,6 @@ class DataObject(object):
         return s
 
     @classmethod
-    def load_from_db(cls, key, scenario, **filters):
-        self = cls(key, scenario)
-        self.init_from_db(key, scenario, **filters)
-        return self
-
-    @classmethod
     def instances(cls):
         """
         Return instances for any subclass of DataObject.
@@ -117,12 +67,6 @@ class DataObject(object):
 
     def init_from_series(self, series, scenario):
         self.init_from_tuple(tuple(series), scenario)
-
-    def timeseries(self):
-        try:
-            return self._timeseries
-        except KeyError:  # TODO: looks like this predates setting _timeseries = None in __init__
-            return None
 
     def add_sensitivity_filter(self, key, filters):  # This function is overwritten in EP with a version that does something
         return filters
@@ -196,10 +140,8 @@ class DataObject(object):
         if len(attrs) > 1:
             columns_with_non_unique_values = [col for col in attrs.columns if len(attrs[col].unique()) != 1]
             cols = ([md.key_col] if md.has_key_col else []) + columns_with_non_unique_values
-            if has_sensitivity_col:
-                raise CsvdbException("DataObject: table '{}': sensitivity '{}': there is unique data by row when it should be constant \n {}".format(tbl_name, sens, attrs[cols]))
-            else:
-                raise CsvdbException("DataObject: table '{}': there is unique data by row when it should be constant \n {}".format(tbl_name, attrs[cols]))
+            sens_text = "sensitivity '{}': ".format(sens) if has_sensitivity_col else ''
+            raise CsvdbException("DataObject: table '{}': {}there is unique data by row when it should be constant \n {}".format(tbl_name, sens_text, attrs[cols]))
         col_to_keep = list(set(md.df_cols) - {'sensitivity'})
         timeseries = matches[col_to_keep]
         if not timeseries[md.df_value_col].isnull().all().all():  # sometimes in EP the data is empty
@@ -217,21 +159,15 @@ class DataObject(object):
                 else:
                     timeseries.index.name = attrs['geography'].values[0]
 
-            if 'gau_from' in timeseries.index.names and 'geography_from' in attrs.columns:
-                assert attrs['geography_from'].values[0] is not None, "table {}, key {}, geography_from can't be None".format(tbl_name, key)
-                timeseries.index = timeseries.index.rename(attrs['geography_from'].values[0], level='gau_from')
-
-            if 'gau_to' in timeseries.index.names and 'geography_to' in attrs.columns:
-                assert attrs['geography_to'].values[0] is not None, "table {}, key {}, geography_to can't be None".format(tbl_name, key)
-                timeseries.index = timeseries.index.rename(attrs['geography_to'].values[0], level='gau_to')
-
-            if 'oth_1' in timeseries.index.names:
-                assert attrs['other_index_1'].values[0] is not None, "table {}, key {}, other_index_1 can't be None when oth_1 index exists".format(tbl_name, key)
-                timeseries.index = timeseries.index.rename(attrs['other_index_1'].values[0], level='oth_1')
-
-            if 'oth_2' in timeseries.index.names:
-                assert attrs['other_index_2'].values[0] is not None, "table {}, key {}, other_index_2 can't be None when oth_2 index exists".format(tbl_name, key)
-                timeseries.index = timeseries.index.rename(attrs['other_index_2'].values[0], level='oth_2')
+            # index levels renamed to the value of an attribute column, in this order:
+            # (level, attribute column, skip if the column is absent, end of the assertion message)
+            for level, attr, optional, when in (('gau_from', 'geography_from', True, ''),
+                                                ('gau_to', 'geography_to', True, ''),
+                                                ('oth_1', 'other_index_1', False, ' when oth_1 index exists'),
+                                                ('oth_2', 'other_index_2', False, ' when oth_2 index exists')):
+                if level in timeseries.index.names and (attr in attrs.columns or not optional):
+                    assert attrs[attr].values[0] is not None, "table {}, key {}, {} can't be None{}".format(tbl_name, key, attr, when)
+                    timeseries.index = timeseries.index.rename(attrs[attr].values[0], level=level)
 
             duplicate_index = timeseries.index.duplicated(keep=False)  # keep = False keeps all of the duplicate indices
             if any(duplicate_index):
@@ -246,10 +182,7 @@ class DataObject(object):
         else:
             self._timeseries = self.raw_values = None
 
-        row = attrs
-
-        tup = tuple(row.values[0])
-        return tup
+        return tuple(attrs.values[0])
 
     def init_from_db(self, key, scenario, **filters):
         db = get_database()

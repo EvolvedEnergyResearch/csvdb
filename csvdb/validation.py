@@ -5,7 +5,6 @@ import importlib
 import os
 import pandas as pd
 import re
-import pdb
 import zstandard as zstd
 
 from .database import SHAPE_DIR, CSV_PATTERN
@@ -23,38 +22,18 @@ def open_csv_text(path):
         return gzip.open(path, 'rt')
     return open(path, 'r')
 
-def mkdirs(newdir, mode=0o770):
-    """
-    Try to create the full path `newdir` and ignore the error if it already exists.
-    """
-    from errno import EEXIST
-
-    try:
-        os.makedirs(newdir, mode)
-    except OSError as e:
-        if e.errno != EEXIST:
-            raise
-
 def git_repo_is_clean(dir, git_exe='git'):
     from subprocess import check_output, PIPE, CalledProcessError
 
     cwd = os.getcwd()
+    os.chdir(dir)
     try:
-        os.chdir(dir)
-
-        try:
-            output = check_output([git_exe, 'status', '--short'], stderr=PIPE)
-            if len(output.strip()) == 0:
-                return True
-            else:
-                return False
-
-        except CalledProcessError: # Not a git repo => treat as clean
-            return True
-
-        except:  # Failed to run git (FileNotFoundError on Windows or OSError on Unix-like)
-            print("WARNING: '{}' not found".format(git_exe))
-            return False
+        return len(check_output([git_exe, 'status', '--short'], stderr=PIPE).strip()) == 0
+    except CalledProcessError: # Not a git repo => treat as clean
+        return True
+    except:  # Failed to run git (FileNotFoundError on Windows or OSError on Unix-like)
+        print("WARNING: '{}' not found".format(git_exe))
+        return False
     finally:
         os.chdir(cwd)
 
@@ -84,9 +63,7 @@ def create_file_map(dbdir):
                     tblname = basename.split('.')[0]   # removes either .csv or .csv.gz
 
                 abspath = os.path.abspath(os.path.join(dirpath, filename)).replace('\\', '/')
-                if tblname not in file_map:
-                    file_map[tblname] = []
-                file_map[tblname].append(abspath[prefixLen:])     # save path relative to dbdir
+                file_map.setdefault(tblname, []).append(abspath[prefixLen:])     # save path relative to dbdir
 
     print("Found {} .CSV files for {}".format(len(file_map), dbdir))
     return file_map
@@ -107,8 +84,7 @@ def create_schema_file(dbdir, schema_file):
                     csvd_name = os.path.split(os.path.split(csvFile)[0])[1][:-5]
                     if csvd_name in finished_csvd_files:
                         continue
-                    else:
-                        finished_csvd_files.append(csvd_name)
+                    finished_csvd_files.append(csvd_name)
                     csvFile = base_path + '/' + csvd_name + '.csv'
 
 
@@ -132,12 +108,10 @@ def update_from_schema(dbdir, schema_file, run):
         basename = os.path.basename(relpath)
         tbl_name = basename.split('.')[0]
 
-        csvFileList = file_map.get(tbl_name)
-
-        if csvFileList is None:
+        if tbl_name not in file_map:
             print('Creating empty file {}'.format(relpath))
             if run:
-                mkdirs(os.path.dirname(abspath))
+                os.makedirs(os.path.dirname(abspath), 0o770, exist_ok=True)
                 with open(abspath, 'w') as f:
                     f.write(','.join(source_cols))
                     f.write('\n')
@@ -224,12 +198,8 @@ def update_from_schema(dbdir, schema_file, run):
 @click.option('--validate', '-v', is_flag=True, default=False,
               help='Validate the database based on validation.csv in the named package.')
 
-def main(dbdir, pkg_name, all, trim_blanks, drop_empty_rows, drop_empty_cols, drop_empty,
-         schema_file, create_schema, delete_orphans, update_schema, include_shapes, save_changes,
-         check_unique, validate):
-    main_fun(dbdir, pkg_name, all, trim_blanks, drop_empty_rows, drop_empty_cols, drop_empty,
-         schema_file, create_schema, delete_orphans, update_schema, include_shapes, save_changes,
-         check_unique, validate)
+def main(**options):
+    main_fun(**options)
 
 def main_fun(dbdir, pkg_name, all=False, trim_blanks=False, drop_empty_rows=False, drop_empty_cols=False, drop_empty=False,
          schema_file=None, create_schema=False, delete_orphans=False, update_schema=False, include_shapes=False, save_changes=False,
